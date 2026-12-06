@@ -172,7 +172,8 @@ class SyncResidentCsvSource implements ShouldQueue
                 throw new RuntimeException("CSV {$source->source_key} kosong atau melebihi batas ukuran yang diizinkan.");
             }
 
-            $records = $this->parseCsv($csv, $source->source_key);
+            $parsedCsv = $this->parseCsv($csv, $source->source_key);
+            $records = $parsedCsv['records'];
 
             if ($records === []) {
                 throw new RuntimeException("CSV {$source->source_key} tidak memiliki baris data; seluruh cluster tidak diubah.");
@@ -191,6 +192,20 @@ class SyncResidentCsvSource implements ShouldQueue
                 } else {
                     $incomingOwners[$normalizedBarcode] = $source->source_key;
                 }
+            }
+
+            foreach ($parsedCsv['duplicates'] as $normalizedBarcode => $lineNumbers) {
+                $owners = $conflicts[$normalizedBarcode]['owners'] ?? [$source->source_key];
+                $owners[] = $source->source_key;
+
+                $duplicateReason = 'codebarcode ganda dalam CSV pada baris '.implode(', ', $lineNumbers);
+
+                $conflicts[$normalizedBarcode] = [
+                    'owners' => array_values(array_unique($owners)),
+                    'reason' => isset($conflicts[$normalizedBarcode])
+                        ? $conflicts[$normalizedBarcode]['reason'].'; '.$duplicateReason
+                        : $duplicateReason,
+                ];
             }
 
             $snapshots[$source->getKey()] = $records;
@@ -322,7 +337,8 @@ class SyncResidentCsvSource implements ShouldQueue
                     throw new RuntimeException('CSV sumber lama kosong atau melebihi batas ukuran yang diizinkan.');
                 }
 
-                $records = $this->parseCsv($csv, $previousSource->source_key);
+                $parsedCsv = $this->parseCsv($csv, $previousSource->source_key);
+                $records = $parsedCsv['records'];
 
                 if ($records === []) {
                     throw new RuntimeException('CSV sumber lama tidak memiliki baris data; perpindahan barcode dibatalkan.');
@@ -542,7 +558,10 @@ class SyncResidentCsvSource implements ShouldQueue
     }
 
     /**
-     * @return array<string, array{codebarcode: string, namakaryawan: string, dob: ?string, status: int}>
+     * @return array{
+     *     records: array<string, array{codebarcode: string, namakaryawan: string, dob: ?string, status: int}>,
+     *     duplicates: array<string, array<int, int>>
+     * }
      */
     private function parseCsv(string $csv, string $sourceKey): array
     {
@@ -556,6 +575,8 @@ class SyncResidentCsvSource implements ShouldQueue
         rewind($stream);
 
         $records = [];
+        $recordLineNumbers = [];
+        $duplicates = [];
         $lineNumber = 0;
 
         try {
@@ -581,6 +602,20 @@ class SyncResidentCsvSource implements ShouldQueue
                     throw new RuntimeException("codebarcode kosong atau terlalu panjang pada {$sourceKey}, baris {$lineNumber}.");
                 }
 
+                $normalizedBarcode = $this->normalizeBarcode($barcode);
+
+                if (isset($duplicates[$normalizedBarcode])) {
+                    $duplicates[$normalizedBarcode][] = $lineNumber;
+
+                    continue;
+                }
+
+                if (isset($records[$normalizedBarcode])) {
+                    $duplicates[$normalizedBarcode] = [$recordLineNumbers[$normalizedBarcode], $lineNumber];
+
+                    continue;
+                }
+
                 if ($name === '' || mb_strlen($name) > 255) {
                     throw new RuntimeException("Nama kosong atau melebihi 255 karakter pada {$sourceKey}, baris {$lineNumber}.");
                 }
@@ -589,24 +624,22 @@ class SyncResidentCsvSource implements ShouldQueue
                     throw new RuntimeException("Status harus bernilai 0 atau 1 pada {$sourceKey}, baris {$lineNumber}.");
                 }
 
-                $normalizedBarcode = $this->normalizeBarcode($barcode);
-
-                if (isset($records[$normalizedBarcode])) {
-                    throw new RuntimeException("codebarcode ganda ditemukan pada {$sourceKey}, baris {$lineNumber}.");
-                }
-
                 $records[$normalizedBarcode] = [
                     'codebarcode' => $barcode,
                     'namakaryawan' => $name,
                     'dob' => $this->parseDateOfBirth($dateOfBirth, $sourceKey, $lineNumber),
                     'status' => (int) $status,
                 ];
+                $recordLineNumbers[$normalizedBarcode] = $lineNumber;
             }
         } finally {
             fclose($stream);
         }
 
-        return $records;
+        return [
+            'records' => $records,
+            'duplicates' => $duplicates,
+        ];
     }
 
     private function normalizeBarcode(string $barcode): string
