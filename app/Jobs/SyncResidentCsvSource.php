@@ -156,6 +156,7 @@ class SyncResidentCsvSource implements ShouldQueue
         $incomingOwners = [];
         $conflicts = [];
         $rowsBySource = [];
+        $duplicatesBySource = [];
 
         foreach ($sources as $source) {
             $response = Http::accept('text/csv, text/plain, */*')
@@ -180,6 +181,7 @@ class SyncResidentCsvSource implements ShouldQueue
             }
 
             $rowsBySource[$source->getKey()] = count($records);
+            $duplicatesBySource[$source->getKey()] = $parsedCsv['duplicates'];
 
             foreach ($records as $normalizedBarcode => $record) {
                 if (isset($incomingOwners[$normalizedBarcode])) {
@@ -192,20 +194,6 @@ class SyncResidentCsvSource implements ShouldQueue
                 } else {
                     $incomingOwners[$normalizedBarcode] = $source->source_key;
                 }
-            }
-
-            foreach ($parsedCsv['duplicates'] as $normalizedBarcode => $lineNumbers) {
-                $owners = $conflicts[$normalizedBarcode]['owners'] ?? [$source->source_key];
-                $owners[] = $source->source_key;
-
-                $duplicateReason = 'codebarcode ganda dalam CSV pada baris '.implode(', ', $lineNumbers);
-
-                $conflicts[$normalizedBarcode] = [
-                    'owners' => array_values(array_unique($owners)),
-                    'reason' => isset($conflicts[$normalizedBarcode])
-                        ? $conflicts[$normalizedBarcode]['reason'].'; '.$duplicateReason
-                        : $duplicateReason,
-                ];
             }
 
             $snapshots[$source->getKey()] = $records;
@@ -235,6 +223,12 @@ class SyncResidentCsvSource implements ShouldQueue
         }
 
         $warningsBySource = [];
+
+        foreach ($sources as $source) {
+            foreach ($duplicatesBySource[$source->getKey()] as $normalizedBarcode => $lineNumbers) {
+                $warningsBySource[$source->getKey()][] = $normalizedBarcode.' (duplikat diabaikan; baris '.implode(', ', $lineNumbers).')';
+            }
+        }
 
         foreach ($conflicts as $normalizedBarcode => $conflict) {
             foreach ($sources as $source) {
@@ -602,20 +596,6 @@ class SyncResidentCsvSource implements ShouldQueue
                     throw new RuntimeException("codebarcode kosong atau terlalu panjang pada {$sourceKey}, baris {$lineNumber}.");
                 }
 
-                $normalizedBarcode = $this->normalizeBarcode($barcode);
-
-                if (isset($duplicates[$normalizedBarcode])) {
-                    $duplicates[$normalizedBarcode][] = $lineNumber;
-
-                    continue;
-                }
-
-                if (isset($records[$normalizedBarcode])) {
-                    $duplicates[$normalizedBarcode] = [$recordLineNumbers[$normalizedBarcode], $lineNumber];
-
-                    continue;
-                }
-
                 if ($name === '' || mb_strlen($name) > 255) {
                     throw new RuntimeException("Nama kosong atau melebihi 255 karakter pada {$sourceKey}, baris {$lineNumber}.");
                 }
@@ -624,12 +604,35 @@ class SyncResidentCsvSource implements ShouldQueue
                     throw new RuntimeException("Status harus bernilai 0 atau 1 pada {$sourceKey}, baris {$lineNumber}.");
                 }
 
-                $records[$normalizedBarcode] = [
+                $normalizedBarcode = $this->normalizeBarcode($barcode);
+                $record = [
                     'codebarcode' => $barcode,
                     'namakaryawan' => $name,
                     'dob' => $this->parseDateOfBirth($dateOfBirth, $sourceKey, $lineNumber),
                     'status' => (int) $status,
                 ];
+
+                if (isset($duplicates[$normalizedBarcode])) {
+                    $duplicates[$normalizedBarcode][] = $lineNumber;
+
+                    if ($record['status'] > $records[$normalizedBarcode]['status']) {
+                        $records[$normalizedBarcode] = $record;
+                    }
+
+                    continue;
+                }
+
+                if (isset($records[$normalizedBarcode])) {
+                    $duplicates[$normalizedBarcode] = [$recordLineNumbers[$normalizedBarcode], $lineNumber];
+
+                    if ($record['status'] > $records[$normalizedBarcode]['status']) {
+                        $records[$normalizedBarcode] = $record;
+                    }
+
+                    continue;
+                }
+
+                $records[$normalizedBarcode] = $record;
                 $recordLineNumbers[$normalizedBarcode] = $lineNumber;
             }
         } finally {
